@@ -1,0 +1,465 @@
+# Example IPsec / IKEv2 process data for wi-ipsec.
+# Educational, practical examples (not live capture).
+
+[[scenarios]]
+name = "IKEv2 Site-to-Site (PSK) - how it happens"
+summary = "Practical flow: two gateways build IKE SA, authenticate with PSK, install ESP tunnel for subnets."
+
+[[scenarios.steps]]
+title = "1. Policy triggers negotiation"
+from = "Gateway A (initiator)"
+to = "Gateway B (responder)"
+protocol = "Kernel policy / IKE daemon"
+details = [
+  "Praxis: traffic from 10.1.0.0/24 to 10.2.0.0/24 matches an IPsec policy -> start IKE.",
+  "StrongSwan: swanctl --initiate --child net-net (or auto=start). Libreswan: auto=start/add + traffic.",
+  "Why: IPsec needs SA state (keys, SPIs, algorithms) before ESP can protect packets.",
+  "| # strongSwan quick check",
+  "| swanctl --list-conns",
+  "| swanctl --initiate --child net-net",
+]
+result = "Initiator sends IKE_SA_INIT."
+
+[[scenarios.steps]]
+title = "2. IKE_SA_INIT request (real payload fields)"
+from = "Initiator"
+to = "Responder (UDP 500)"
+protocol = "IKEv2"
+details = [
+  "SAi1: proposals (ENCR, PRF, INTEG/AEAD, DH group). Example: AES_GCM_16-256 + PRF_HMAC_SHA2_256 + DH 14/19.",
+  "KEi + Ni: DH public value and nonce (needed for shared key derivation).",
+  "NAT_DETECTION_SOURCE_IP / DESTINATION_IP: detect NAT.",
+  "| IKE Header (example):",
+  "|   Initiator SPI: 0x8f3a2c1d4e5b6a70",
+  "|   Responder SPI: 0x0000000000000000  (unknown yet)",
+  "|   Next Payload: SA",
+  "|   Version: 2.0   Exchange: IKE_SA_INIT (34)",
+  "|   Flags: I (Initiator)  MsgID: 0  Length: 336",
+  "| Payloads: SAi1, KEi, Ni, N(NAT_DETECTION_SOURCE_IP), N(NAT_DETECTION_DESTINATION_IP)",
+]
+result = "Responder picks a proposal or rejects (NO_PROPOSAL_CHOSEN)."
+
+[[scenarios.steps]]
+title = "3. IKE_SA_INIT response"
+from = "Responder"
+to = "Initiator"
+protocol = "IKEv2"
+details = [
+  "SAr1: chosen proposal. KEr + Nr: responder DH share + nonce.",
+  "Optional CERTREQ/cookie. Cookie can mitigate DoS.",
+  "Praxis: if DH group mismatch, responder may send INVALID_KE_PAYLOAD with preferred group.",
+  "Both sides derive SKEYSEED/SK_* keys -> IKE SA can encrypt next messages.",
+  "| Selected proposal (example):",
+  "|   ENCR_AES_GCM_16 (256-bit)  PRF_HMAC_SHA2_256  DH_GROUP_19 (ECP256)",
+]
+result = "IKE SA keys exist; identities not authenticated yet."
+
+[[scenarios.steps]]
+title = "4. IKE_AUTH (PSK)"
+from = "Initiator"
+to = "Responder (encrypted)"
+protocol = "IKEv2 (SK_e/SK_a)"
+details = [
+  "IDi + AUTH: identity and PSK-based auth proof (MAC over IKE data).",
+  "TSi/TSr: traffic selectors (which subnets/protocols/ports are protected).",
+  "SAi2: Child SA proposal (ESP algorithms).",
+  "Praxis: PSK must match on both sides; identity must match config (IP/FQDN).",
+  "| Traffic Selectors (example):",
+  "|   TSi: 10.1.0.0/24  proto:any  ports:0-65535",
+  "|   TSr: 10.2.0.0/24  proto:any  ports:0-65535",
+]
+result = "Responder verifies AUTH and policy (TS, identity)."
+
+[[scenarios.steps]]
+title = "5. IKE_AUTH response + Child SA install"
+from = "Responder"
+to = "Initiator"
+protocol = "IKEv2 (encrypted)"
+details = [
+  "IDr + AUTH: responder authenticates back.",
+  "SAr2/TSr/TSi: accepted ESP SA and selectors.",
+  "Child SA keys (KEYMAT) derived for ESP encryption/integrity.",
+  "Praxis result: kernel XFRM (Linux) gets SPI, keys, policy.",
+  "| # Linux check (example)",
+  "| ip xfrm state",
+  "| ip xfrm policy",
+]
+result = "IKE SA ESTABLISHED. ESP Child SA ESTABLISHED."
+
+[[scenarios.steps]]
+title = "6. ESP traffic (tunnel mode)"
+from = "Gateway A"
+to = "Gateway B"
+protocol = "ESP (IP proto 50) or UDP 4500 (NAT-T)"
+details = [
+  "Inner packet (e.g. 10.1.0.5 -> 10.2.0.10) is encrypted and wrapped.",
+  "ESP: SPI + Seq + IV + encrypted payload + ICV/tag.",
+  "Tunnel mode: whole original IP packet is inside; new outer IP is gateway-to-gateway.",
+  "| ESP packet (example):",
+  "|   Outer IP: 198.51.100.1 -> 203.0.113.1  Proto: ESP(50)",
+  "|   ESP SPI: 0xc0a80123   Seq: 00000001",
+  "|   IV: 0x7b2e9f...      Payload: <encrypted inner IP packet>",
+  "|   ICV/Tag: 16 bytes (AEAD auth tag)",
+  "| Inner (after decrypt): 10.1.0.5 -> 10.2.0.10 TCP 443",
+]
+result = "Data protected. SPI selects SA; bad ICV/old seq -> drop."
+
+[[scenarios]]
+name = "Real configs: strongSwan (swanctl)"
+summary = "Practical strongSwan IKEv2 site-to-site PSK example."
+
+[[scenarios.steps]]
+title = "swanctl.conf (gateway A)"
+from = "Admin"
+to = "strongSwan"
+protocol = "config"
+details = [
+  "File: /etc/swanctl/swanctl.conf",
+  "| connections {",
+  "|   net-net {",
+  "|     local_addrs  = 198.51.100.1",
+  "|     remote_addrs = 203.0.113.1",
+  "|     local { auth = psk  id = gw-a.example }",
+  "|     remote { auth = psk id = gw-b.example }",
+  "|     children {",
+  "|       net {",
+  "|         local_ts  = 10.1.0.0/24",
+  "|         remote_ts = 10.2.0.0/24",
+  "|         esp_proposals = aes256gcm16-prfsha256-ecp256",
+  "|         start_action = start",
+  "|       }",
+  "|     }",
+  "|     version = 2",
+  "|     proposals = aes256gcm16-prfsha256-ecp256",
+  "|   }",
+  "| }",
+]
+result = "Defines IKEv2 connection + child SA (ESP) selectors."
+
+[[scenarios.steps]]
+title = "swanctl secrets (PSK)"
+from = "Admin"
+to = "strongSwan"
+protocol = "config"
+details = [
+  "File: /etc/swanctl/swanctl.conf (secrets section) or secrets.conf",
+  "| secrets {",
+  "|   ike-net {",
+  "|     id-1 = gw-a.example",
+  "|     id-2 = gw-b.example",
+  "|     secret = \"0sFz9...use-a-strong-random-secret...\"",
+  "|   }",
+  "| }",
+  "Praxis: use strong random PSKs; prefer per-peer secrets; protect file perms."
+]
+result = "Both sides must have matching PSK for the IDs."
+
+[[scenarios.steps]]
+title = "Commands & expected output"
+from = "Operator"
+to = "strongSwan"
+protocol = "CLI"
+details = [
+  "| sudo swanctl --load-all",
+  "| sudo swanctl --initiate --child net",
+  "| sudo swanctl --list-sas",
+  "| net-net: #1, ESTABLISHED, IKEv2, 8f3a2c1d4e5b6a70_i* 1b2c3d4e5f607182_r",
+  "|   local  'gw-a.example' @ 198.51.100.1[500]",
+  "|   remote 'gw-b.example' @ 203.0.113.1[500]",
+  "|   AES_GCM_16-256/PRF_HMAC_SHA2_256/ECP_256",
+  "|   net: #2, reqid 1, INSTALLED, TUNNEL, ESP:AES_GCM_16-256",
+  "|     10.1.0.0/24 === 10.2.0.0/24",
+]
+result = "You can see IKE SA + Child SA, SPIs, crypto, and selectors."
+
+[[scenarios]]
+name = "Real configs: Libreswan"
+summary = "Practical Libreswan IKEv2 site-to-site PSK example."
+
+[[scenarios.steps]]
+title = "ipsec.conf"
+from = "Admin"
+to = "Libreswan"
+protocol = "config"
+details = [
+  "File: /etc/ipsec.conf",
+  "| conn net-net",
+  "|     keyexchange=ikev2",
+  "|     ikev2=insist",
+  "|     left=198.51.100.1",
+  "|     leftid=@gw-a.example",
+  "|     leftsubnet=10.1.0.0/24",
+  "|     right=203.0.113.1",
+  "|     rightid=@gw-b.example",
+  "|     rightsubnet=10.2.0.0/24",
+  "|     authby=secret",
+  "|     ike=aes_gcm256-sha2_256;dh19",
+  "|     phase2=esp",
+  "|     phase2alg=aes_gcm256;dh19",
+  "|     type=tunnel",
+  "|     auto=start",
+]
+result = "Defines same VPN policy with Libreswan syntax."
+
+[[scenarios.steps]]
+title = "ipsec.secrets"
+from = "Admin"
+to = "Libreswan"
+protocol = "config"
+details = [
+  "File: /etc/ipsec.secrets (or /etc/ipsec.d/*.secrets)",
+  "| @gw-a.example @gw-b.example : PSK \"0sFz9...use-a-strong-random-secret...\"",
+  "Praxis: lock down permissions (root readable only)."
+]
+result = "PSK used during IKE_AUTH."
+
+[[scenarios.steps]]
+title = "Commands & status"
+from = "Operator"
+to = "Libreswan"
+protocol = "CLI"
+details = [
+  "| sudo ipsec restart",
+  "| sudo ipsec up net-net",
+  "| sudo ipsec status | grep net-net",
+  "| sudo ipsec trafficstatus",
+  "| # trafficstatus example:",
+  "| #006 #2: \"net-net\", type=ESP, add_time=..., inBytes=12345, outBytes=23456,",
+  "| #     id='@gw-b.example', le=10.1.0.0/24 ri=10.2.0.0/24",
+]
+result = "Confirms tunnel up and traffic flowing."
+
+[[scenarios]]
+name = "Real configs: Road Warrior (EAP-MSCHAPv2)"
+summary = "Practical remote-access pattern: server cert + user password via EAP-MSCHAPv2."
+
+[[scenarios.steps]]
+title = "strongSwan server idea (EAP)"
+from = "Admin"
+to = "strongSwan gateway"
+protocol = "config"
+details = [
+  "Praxis: gateway authenticates with cert; clients use EAP-MSCHAPv2 username/password.",
+  "| connections {",
+  "|   rw {",
+  "|     pools = rw_pool",
+  "|     local { auth = pubkey  certs = gw.pem  id = vpn.example }",
+  "|     remote { auth = eap-mschapv2  eap_id = %any }",
+  "|     children { rw { local_ts = 10.10.0.0/16 } }",
+  "|     send_certreq = no",
+  "|   }",
+  "| }",
+  "| secrets { eap-alice { id = alice  secret = \"StrongPass!\" } }",
+]
+result = "Common enterprise/user VPN pattern (often backed by RADIUS)."
+
+[[scenarios.steps]]
+title = "Why this is used / cautions"
+from = "Security"
+to = "Operator"
+protocol = "guidance"
+details = [
+  "Why: easy user onboarding with usernames/passwords + central auth.",
+  "Must: clients validate server certificate (prevents MITM).",
+  "Must: strong passwords / MFA via RADIUS where possible.",
+  "Note: MSCHAPv2 is password-based; EAP-TLS (client certs) is stronger when manageable."
+]
+result = "Practical and common, but deploy carefully."
+
+[[scenarios]]
+name = "ESP / IKEv2 packet fields (concrete examples)"
+summary = "What the packets/fields look like in practice (conceptual but concrete)."
+
+[[scenarios.steps]]
+title = "IKEv2 header fields"
+from = "Packet"
+to = "Parser"
+protocol = "IKEv2"
+details = [
+  "| IKEv2 Header (28 bytes):",
+  "|   Initiator SPI (8 bytes): 8f 3a 2c 1d 4e 5b 6a 70",
+  "|   Responder SPI (8 bytes): 00 00 00 00 00 00 00 00",
+  "|   Next Payload (1): SA(33)   Version (1): 0x20 (v2.0)",
+  "|   Exchange Type (1): 34 (IKE_SA_INIT)",
+  "|   Flags (1): 0x08 (Initiator)  Message ID (4): 0",
+  "|   Length (4): 336",
+  "Why: SPIs identify IKE SA; exchange type tells state machine; MsgID orders exchanges."
+]
+result = "This is the minimum you parse to understand the IKE flow."
+
+[[scenarios.steps]]
+title = "ESP packet layout"
+from = "Packet"
+to = "Kernel/IPsec stack"
+protocol = "ESP"
+details = [
+  "| ESP Tunnel Packet:",
+  "| [Outer IPv4][ESP Header][IV][Encrypted Inner IPv4+L4+Data][Pad][PadLen][NextHdr][ICV/Tag]",
+  "| Example:",
+  "|   Outer Src/Dst: 198.51.100.1 -> 203.0.113.1",
+  "|   SPI: 0xC0A80123",
+  "|   Sequence: 0x00000001",
+  "|   NextHdr (inner): IPv4 (4)",
+  "Why: SPI selects SA; seq prevents replay; ICV/tag proves integrity."
+]
+result = "Receiver authenticates+decrypts, then applies inner policy/routing."
+
+[[scenarios.steps]]
+title = "Traffic Selector (TS) example"
+from = "IKE_AUTH"
+to = "Policy"
+protocol = "IKEv2 TS payload"
+details = [
+  "| TSi (initiator):",
+  "|   TS Type: TS_IPV4_ADDR_RANGE",
+  "|   Protocol: 0 (any)  Port range: 0-65535",
+  "|   Start: 10.1.0.0  End: 10.1.0.255  (== /24)",
+  "| TSr (responder): 10.2.0.0 - 10.2.0.255",
+  "Praxis: TS mismatch is a top cause of 'no proposal chosen'/'TS_UNACCEPTABLE' style failures."
+]
+result = "Defines which traffic goes into the tunnel."
+
+[[scenarios]]
+name = "Auth methods (practical)"
+summary = "Who proves identity, and how. Choose based on scale and threat model."
+
+[[scenarios.steps]]
+title = "PSK (Pre-Shared Key)"
+from = "Peer"
+to = "Peer"
+protocol = "IKEv2 AUTH"
+details = [
+  "How: both sides know same secret; AUTH proves knowledge without sending PSK directly.",
+  "Praxis: easy for small/site-to-site setups. Risk: key sharing/rotation pain; weak PSK = bad.",
+  "Use strong random PSK; prefer per-peer PSKs for road warriors if used.",
+  "| ipsec.secrets (Libreswan):  @gw-a @gw-b : PSK \"<strong-random>\"",
+]
+result = "Simple, but scaling/management is limited."
+
+[[scenarios.steps]]
+title = "Certificates (RSA/ECDSA)"
+from = "Peer"
+to = "Peer"
+protocol = "IKEv2 AUTH + CERT"
+details = [
+  "How: each side has cert+private key; AUTH is signature verified via CA trust.",
+  "Praxis: best for many peers/sites. Needs PKI (CA, issuance, revocation, expiry).",
+  "ID must match cert SAN/subject rule (FQDN, email, DN etc.).",
+  "| strongSwan: local { auth = pubkey  certs = gw.pem  id = \"CN=gw-a.example\" }",
+]
+result = "Strong identity and scalable management (with PKI discipline)."
+
+[[scenarios.steps]]
+title = "EAP (remote access users)"
+from = "Client"
+to = "VPN gateway"
+protocol = "IKEv2 + EAP"
+details = [
+  "How: IKEv2 carries EAP for client auth (common for road warriors). Server is usually cert-authenticated.",
+  "Praxis: username/password or client cert flows can be centralized (RADIUS/IdP).",
+  "EAP is a framework; method matters (EAP-MSCHAPv2, EAP-TLS, etc.)."
+]
+result = "Good for user-based VPN access; method choice affects security."
+
+[[scenarios.steps]]
+title = "EAP-MSCHAPv2 / EAP-TLS (concrete)"
+from = "VPN client"
+to = "Gateway/RADIUS"
+protocol = "EAP inside IKEv2"
+details = [
+  "EAP-MSCHAPv2: username/password challenge-response. Common, easy, but password-based.",
+  "Must: client validates server cert; use strong passwords / MFA via RADIUS where possible.",
+  "EAP-TLS: client certificate auth (stronger, no password sharing, needs cert lifecycle).",
+  "| strongSwan remote auth:  auth = eap-mschapv2",
+  "| strongSwan secret:       eap-alice { id = alice  secret = \"StrongPass!\" }",
+  "| note: CHAP/MSCHAPv2 in IKEv2 is typically used via EAP, not as plain IKE PSK/cert auth."
+]
+result = "Pick method by UX + security + operations."
+
+[[scenarios]]
+name = "Diffie-Hellman & crypto (why/how)"
+summary = "DH gives fresh shared secret. Crypto choices decide security and performance."
+
+[[scenarios.steps]]
+title = "What DH does in IKE_SA_INIT"
+from = "Initiator/Responder"
+to = "Both"
+protocol = "IKEv2 KE payload"
+details = [
+  "Peers exchange public DH values (KEi/KEr) and compute same shared secret privately.",
+  "Nonces (Ni/Nr) are mixed in key derivation (SKEYSEED -> SK_*).",
+  "Why: eavesdropper cannot compute secret from public values (hard problem).",
+  "| KE payload (concept): DH Group #19 (ECP256), Key Exchange Data: <256-bit public value>",
+]
+result = "Shared keys for IKE SA encryption/integrity."
+
+[[scenarios.steps]]
+title = "DH groups (practical choices)"
+from = "Config"
+to = "Negotiation"
+protocol = "IKE proposal"
+details = [
+  "MODP (classic): group 14 (2048-bit, legacy/common), stronger but slower higher groups.",
+  "ECP (elliptic curve): 19/20/21 (256/384/521) common and efficient.",
+  "Modern: Curve25519/448 (group 31/32) where supported.",
+  "Praxis: prefer modern ECP/Curve25519; avoid weak/old groups; match both peers.",
+  "| strongSwan: proposals = aes256gcm16-prfsha256-ecp256",
+  "| Libreswan:  ike=aes_gcm256-sha2_256;dh19",
+]
+result = "Same group must be selected; mismatch causes failure/retry."
+
+[[scenarios.steps]]
+title = "PFS and ESP algorithms"
+from = "IKE/Child SA rekey"
+to = "New keys"
+protocol = "IKEv2 CREATE_CHILD_SA"
+details = [
+  "PFS means new DH exchange when rekeying Child SA -> new keys independent of old ones.",
+  "AEAD preferred: AES-GCM (aes128gcm16/aes256gcm16) or ChaCha20-Poly1305.",
+  "Older style: AES-CBC + HMAC-SHA2 (separate ENCR+INTEG).",
+  "| ESP proposal (example): ESP:AES_GCM_16-256/NO_EXT_SEQ  (AEAD, no separate INTEG)",
+]
+result = "Fresh key material per rekey; simple strong ESP crypto."
+
+[[scenarios]]
+name = "NAT-T, DPD, rekey (operations)"
+summary = "What keeps VPNs alive and stable in real networks."
+
+[[scenarios.steps]]
+title = "NAT traversal (NAT-T)"
+from = "Peers"
+to = "NAT device in path"
+protocol = "UDP 4500"
+details = [
+  "IKE_SA_INIT detects NAT via NAT_DETECTION hashes.",
+  "If NAT exists: ESP is UDP-encapsulated (usually UDP 4500) so NAT can map flows.",
+  "Praxis: open UDP 500 and UDP 4500; allow ESP if no NAT-T.",
+  "| Firewall (example): allow udp/500, udp/4500; esp proto 50 (optional when NAT-T used)",
+]
+result = "VPN works across home/office NATs."
+
+[[scenarios.steps]]
+title = "DPD / liveness"
+from = "Peer"
+to = "Peer"
+protocol = "IKEv2 INFORMATIONAL"
+details = [
+  "Dead Peer Detection/liveness checks confirm peer is still reachable.",
+  "Praxis: prevents black-hole tunnels after outage/NAT mapping loss.",
+  "Tune timers for mobile links vs stable site links.",
+  "| Libreswan: dpddelay=30s dpdtimeout=120s dpdaction=restart",
+]
+result = "Stale SAs detected and cleaned/recreated."
+
+[[scenarios.steps]]
+title = "Rekey and lifetime"
+from = "IKE daemon"
+to = "Peer"
+protocol = "CREATE_CHILD_SA / INFORMATIONAL"
+details = [
+  "SAs have soft/hard lifetimes (time/bytes). Rekey creates new SA before expiry.",
+  "Praxis: avoid both sides rekeying at same instant (implementation handles; config can tune).",
+  "DELETE notifies peer when SA removed.",
+  "| strongSwan:  rekey_time = 1h   life_time = 1h10m",
+]
+result = "Continuous security with minimal downtime."
